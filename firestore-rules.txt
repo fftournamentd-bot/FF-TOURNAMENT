@@ -1,0 +1,367 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- সাধারণ হেল্পার ----------
+    function signedIn() { return request.auth != null; }
+    function isAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+    function walletPath(uid) { return /databases/$(database)/documents/wallets/$(uid); }
+    function txPath(id)      { return /databases/$(database)/documents/walletTx/$(id); }
+    function tourPath(id)    { return /databases/$(database)/documents/tournaments/$(id); }
+    function entryPath(id)   { return /databases/$(database)/documents/entries/$(id); }
+    function wdPath(id)      { return /databases/$(database)/documents/withdrawals/$(id); }
+    function userPath(uid)   { return /databases/$(database)/documents/users/$(uid); }
+    // ব্যান করা ইউজার জয়েন/ডিপোজিট/উইথড্র করতে পারবে না
+    function modPath(uid)    { return /databases/$(database)/documents/moderators/$(uid); }
+    function ticketPath(id)  { return /databases/$(database)/documents/tickets/$(id); }
+    function ffPath(ff)      { return /databases/$(database)/documents/ffuids/$(ff); }
+    function cfgPath()       { return /databases/$(database)/documents/config/site; }
+    function isMod()   { return signedIn() && exists(modPath(request.auth.uid)); }
+    function isStaff() { return isAdmin() || isMod(); }
+    function isBanned(uid) { return exists(userPath(uid)) && get(userPath(uid)).data.get('banned', false) == true; }
+
+    // ---------- অ্যাডমিন তালিকা (কনসোল থেকে হাতে বানাতে হবে) ----------
+    match /admins/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // ---------- মডারেটর তালিকা (শুধু অ্যাডমিন যোগ/বাদ দিতে পারবে) ----------
+    match /moderators/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow write: if isAdmin();
+    }
+
+    // ---------- সাইট সেটিং ----------
+    match /config/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ---------- টুর্নামেন্ট ----------
+    match /tournaments/{tid} {
+      allow read: if true;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || joinBump(tid);
+    }
+    // ইউজার শুধু "filled" ঠিক ১ বাড়াতে পারবে, এবং একই ব্যাচে নিজের এন্ট্রি তৈরি হতে হবে
+    function joinBump(tid) {
+      let eid = tid + '_' + request.auth.uid;
+      return signedIn()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['filled'])
+        && request.resource.data.filled == resource.data.filled + 1
+        && resource.data.status == 'open'
+        && resource.data.filled < resource.data.maxSlots
+        && !exists(entryPath(eid))
+        && existsAfter(entryPath(eid));
+    }
+
+    // ---------- ইউজার প্রোফাইল ----------
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['username', 'displayName', 'phone', 'createdAt', 'referredBy'])
+        && request.resource.data.username is string
+        && request.resource.data.username.matches('^[a-z0-9]{3,24}$')
+        && (!('referredBy' in request.resource.data)
+            || (request.resource.data.referredBy is string
+                && request.resource.data.referredBy.matches('^[a-z0-9]{3,24}$')
+                && request.resource.data.referredBy != request.resource.data.username));
+      // অ্যাডমিন যেকোনো ফিল্ড বদলাতে পারবে (যেমন banned); ইউজার শুধু নিজের নাম ও ফোন
+      allow update: if isAdmin() || (signedIn() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'phone', 'ign', 'ffUid', 'avatar', 'team'])
+        && okProfile(request.resource.data)
+        && ffChange(uid));
+      allow delete: if false;
+    }
+
+    // গেম UID একবার সেট হলে ইউজার বদলাতে পারবে না; নতুন UID সেট করতে হলে একই ব্যাচে ffuids ক্লেইম লাগবে
+    function ffChange(uid) {
+      let n = request.resource.data.get('ffUid', '');
+      let o = resource.data.get('ffUid', '');
+      return n == o
+        || (o == '' && n.matches('^[0-9]{6,14}$')
+            && existsAfter(ffPath(n)) && getAfter(ffPath(n)).data.owner == uid);
+    }
+    function okTeam(t) {
+      return t is map && t.keys().hasOnly(['name', 'members'])
+        && t.name is string && t.name.size() <= 24
+        && t.members is list && t.members.size() <= 5;
+    }
+
+    // প্রোফাইলের ঐচ্ছিক ফিল্ডগুলোর মান যাচাই
+    function okProfile(d) {
+      return (!('ffUid' in d) || (d.ffUid is string && (d.ffUid == '' || d.ffUid.matches('^[0-9]{6,14}$'))))
+        && (!('team' in d) || okTeam(d.team))
+        && (!('ign' in d) || (d.ign is string && d.ign.size() <= 30))
+        && (!('avatar' in d) || (d.avatar is string && d.avatar.size() <= 8))
+        && (!('displayName' in d) || (d.displayName is string && d.displayName.size() <= 40))
+        && (!('phone' in d) || (d.phone is string && d.phone.size() <= 11));
+    }
+
+    // ---------- Player verification ----------
+    // Player can submit/read only their own request; only admin can review or change it.
+    match /verificationRequests/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.keys().hasOnly(['uid','username','ign','ffUid','status','at'])
+        && request.resource.data.username is string
+        && request.resource.data.ign is string
+        && request.resource.data.ign.size() > 0
+        && request.resource.data.ffUid is string
+        && request.resource.data.ffUid.matches('^[0-9]{6,14}$');
+      allow update: if isAdmin() || (signedIn() && request.auth.uid == uid
+        && resource.data.status == 'rejected'
+        && request.resource.data.uid == uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.keys().hasOnly(['uid','username','ign','ffUid','status','at'])
+        && request.resource.data.ign is string && request.resource.data.ign.size() > 0
+        && request.resource.data.ffUid is string
+        && request.resource.data.ffUid.matches('^[0-9]{6,14}$'));
+      allow delete: if isAdmin();
+    }
+
+    // ---------- ওয়ালেট ----------
+    // ইউজার নিজে ব্যালেন্স কমাতে পারবে শুধু তখন, যখন একই ব্যাচে একটা নতুন walletTx (join/withdraw) তৈরি হয়
+    // এবং কমার পরিমাণ ঠিক ওই walletTx এর amount এর সমান। ব্যালেন্স বাড়াতে পারবে শুধু অ্যাডমিন।
+    match /wallets/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['balance'])
+        && request.resource.data.balance == 0;
+      allow update: if isAdmin() || spend(uid);
+      allow delete: if false;
+    }
+    function spend(uid) {
+      let d = request.resource.data;
+      let tx = getAfter(txPath(d.lastTx));
+      return signedIn() && request.auth.uid == uid
+        && d.keys().hasOnly(['balance', 'lastTx', 'win'])
+        && d.lastTx is string
+        && !exists(txPath(d.lastTx))
+        && existsAfter(txPath(d.lastTx))
+        && tx.data.uid == uid
+        && tx.data.type in ['join', 'withdraw']
+        && tx.data.amount is number
+        && tx.data.amount > 0
+        && d.balance == resource.data.balance - tx.data.amount
+        && d.balance >= 0
+        && winOk(d, tx.data.type, tx.data.amount);
+    }
+
+    // জেতা ব্যালেন্স (win): উইথড্রতে win থেকেই কাটে; জয়েনে আগে ডিপোজিটের টাকা খরচ হয়, win কমে শুধু যতটা না কমালে ব্যালেন্সের চেয়ে বেশি হয়ে যায়
+    function winOk(d, type, amt) {
+      let wb = resource.data.get('win', 0);
+      let wa = d.get('win', 0);
+      return wa >= 0 && wa <= d.balance
+        && ((type == 'withdraw' && wb >= amt && wa == wb - amt)
+            || (type == 'join' && ((wb <= d.balance && wa == wb) || (wb > d.balance && wa == d.balance))));
+    }
+
+    // ---------- লেনদেনের খাতা (একবার লিখলে আর বদলানো/মোছা যায় না) ----------
+    match /walletTx/{id} {
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isAdmin() || userTx(id);
+      allow update, delete: if false;
+    }
+    function userTx(id) {
+      let d = request.resource.data;
+      return signedIn() && d.uid == request.auth.uid
+        && d.keys().hasOnly(['uid', 'type', 'amount', 'tid', 'wid', 'at'])
+        && d.amount is number && d.amount > 0
+        && ((d.type == 'join' && joinTx(id, d)) || (d.type == 'withdraw' && withdrawTx(id, d)));
+    }
+    function joinTx(id, d) {
+      let t = get(tourPath(d.tid));
+      return id == 'join_' + d.tid + '_' + request.auth.uid
+        && d.amount == t.data.entryFee
+        && existsAfter(entryPath(d.tid + '_' + request.auth.uid));
+    }
+    function withdrawTx(id, d) {
+      let w = getAfter(wdPath(d.wid));
+      return id == 'withdraw_' + d.wid
+        && w.data.uid == request.auth.uid
+        && w.data.amount == d.amount
+        && w.data.status == 'pending';
+    }
+
+    // ---------- টুর্নামেন্টে জয়েন (এন্ট্রি) ----------
+    match /entries/{eid} {
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if joinEntry(eid);
+      allow update: if isAdmin() || (signedIn() && request.auth.uid == uid
+        && resource.data.status == 'rejected'
+        && request.resource.data.uid == uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.keys().hasOnly(['uid','username','ign','ffUid','status','at'])
+        && request.resource.data.ign is string && request.resource.data.ign.size() > 0
+        && request.resource.data.ffUid is string
+        && request.resource.data.ffUid.matches('^[0-9]{6,14}$'));
+      allow delete: if isAdmin();
+    }
+    function joinEntry(eid) {
+      let d = request.resource.data;
+      let t = get(tourPath(d.tid));
+      let tAfter = getAfter(tourPath(d.tid));
+      return signedIn()
+        && !isBanned(request.auth.uid)
+        && d.uid == request.auth.uid
+        && eid == d.tid + '_' + request.auth.uid
+        && d.keys().hasOnly(['uid', 'tid', 'username', 'ign', 'ffUid', 'team', 'members', 'fee', 'at'])
+        && d.fee == t.data.entryFee
+        && ffOwned(d.get('ffUid', ''))
+        && t.data.status == 'open'
+        && t.data.filled < t.data.maxSlots
+        && tAfter.data.filled == t.data.filled + 1
+        && (t.data.entryFee == 0
+            || (!exists(txPath('join_' + eid))
+                && existsAfter(txPath('join_' + eid))
+                && getAfter(walletPath(request.auth.uid)).data.lastTx == 'join_' + eid));
+    }
+
+    // গেম UID অবশ্যই এই ইউজারের নামে ক্লেইম করা থাকতে হবে (এক UID = এক অ্যাকাউন্ট)
+    function ffOwned(ff) {
+      return ff.matches('^[0-9]{6,14}$')
+        && ((exists(ffPath(ff)) && get(ffPath(ff)).data.owner == request.auth.uid)
+            || (!exists(ffPath(ff)) && existsAfter(ffPath(ff)) && getAfter(ffPath(ff)).data.owner == request.auth.uid));
+    }
+    match /ffuids/{ff} {
+      allow get: if signedIn();
+      allow list: if isAdmin();
+      allow create: if signedIn() && ff.matches('^[0-9]{6,14}$')
+        && request.resource.data.keys().hasOnly(['owner', 'at'])
+        && request.resource.data.owner == request.auth.uid
+        && getAfter(userPath(request.auth.uid)).data.get('ffUid', '') == ff;
+      allow update: if isAdmin() || (signedIn() && request.auth.uid == uid
+        && resource.data.status == 'rejected'
+        && request.resource.data.uid == uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.keys().hasOnly(['uid','username','ign','ffUid','status','at'])
+        && request.resource.data.ign is string && request.resource.data.ign.size() > 0
+        && request.resource.data.ffUid is string
+        && request.resource.data.ffUid.matches('^[0-9]{6,14}$'));
+      allow delete: if isAdmin();
+    }
+
+    // ---------- রুম ID/পাসওয়ার্ড: শুধু জয়েন করা ইউজার ও অ্যাডমিন দেখবে ----------
+    match /rooms/{tid} {
+      allow read: if signedIn() && (isAdmin()
+        || (exists(entryPath(tid + '_' + request.auth.uid))
+            && request.time.toMillis() >= resource.data.get('publishAt', 0)));
+      allow write: if isAdmin();
+    }
+
+    // ---------- ডিপোজিট অনুরোধ (ডকুমেন্ট আইডি = method_TrxID, তাই একই TrxID দুইবার চলবে না) ----------
+    match /deposits/{id} {
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if signedIn()
+        && !isBanned(request.auth.uid)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'username', 'amount', 'method', 'trxId', 'sender', 'ref', 'status', 'at'])
+        && (!('ref' in request.resource.data) || (request.resource.data.ref is string && request.resource.data.ref.size() <= 12))
+        && request.resource.data.status == 'pending'
+        && request.resource.data.amount is number
+        && request.resource.data.amount >= 10 && request.resource.data.amount <= 100000
+        && request.resource.data.method in ['bkash', 'nagad', 'rocket']
+        && request.resource.data.trxId is string
+        && request.resource.data.trxId.size() >= 6 && request.resource.data.trxId.size() <= 20
+        && id == request.resource.data.method + '_' + request.resource.data.trxId;
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // ---------- উইথড্র অনুরোধ (ব্যালেন্স সাথে সাথে কেটে রাখা হয়) ----------
+    match /withdrawals/{id} {
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if signedIn()
+        && !isBanned(request.auth.uid)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'username', 'amount', 'method', 'number', 'status', 'at'])
+        && request.resource.data.status == 'pending'
+        && request.resource.data.amount is number
+        && request.resource.data.amount >= 50
+        && (!exists(cfgPath())
+            || (request.resource.data.amount >= get(cfgPath()).data.get('wdMin', 50)
+                && request.resource.data.amount <= get(cfgPath()).data.get('wdMax', 1000000)))
+        && request.resource.data.method in ['bkash', 'nagad', 'rocket']
+        && request.resource.data.number is string
+        && request.resource.data.number.matches('^01[0-9]{9}$')
+        && !exists(txPath('withdraw_' + id))
+        && existsAfter(txPath('withdraw_' + id))
+        && getAfter(walletPath(request.auth.uid)).data.lastTx == 'withdraw_' + id;
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // ---------- নোটিফিকেশন (uid == 'all' হলে সবাই পড়বে; লিখবে শুধু অ্যাডমিন) ----------
+    match /notifications/{id} {
+      allow read: if resource.data.uid == 'all'
+        || (signedIn() && (resource.data.uid == request.auth.uid || isAdmin()));
+      allow write: if isAdmin();
+    }
+
+    // ---------- বিজয়ীদের তালিকা ----------
+    match /winners/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ---------- পাসওয়ার্ড রিসেট অনুরোধ (লগইন ছাড়াই পাঠানো যায়) ----------
+    match /resets/{id} {
+      allow create: if request.resource.data.keys().hasOnly(['username', 'phone', 'note', 'status', 'at'])
+        && request.resource.data.username is string
+        && request.resource.data.username.matches('^[a-z0-9]{3,24}$')
+        && request.resource.data.phone is string && request.resource.data.phone.size() <= 11
+        && request.resource.data.note is string && request.resource.data.note.size() <= 200
+        && request.resource.data.status == 'open'
+        && request.resource.data.at is number;
+      allow read, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+
+    // ---------- সাপোর্ট টিকেট / রিপোর্ট ----------
+    match /tickets/{id} {
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isStaff());
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'username', 'type', 'subject', 'tid', 'proof', 'status', 'at', 'last', 'lastBy'])
+        && request.resource.data.type in ['support', 'report']
+        && request.resource.data.subject is string
+        && request.resource.data.subject.size() >= 1 && request.resource.data.subject.size() <= 80
+        && request.resource.data.tid is string && request.resource.data.tid.size() <= 40
+        && request.resource.data.proof is string && request.resource.data.proof.size() <= 300
+        && request.resource.data.status == 'open'
+        && request.resource.data.lastBy == 'user'
+        && request.resource.data.at is number && request.resource.data.last is number;
+      allow update: if isStaff()
+        || (signedIn() && resource.data.uid == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['last', 'lastBy', 'status'])
+            && request.resource.data.lastBy == 'user'
+            && request.resource.data.status == 'open');
+      allow delete: if isAdmin();
+
+      match /msgs/{mid} {
+        allow read: if signedIn() && (get(ticketPath(id)).data.uid == request.auth.uid || isStaff());
+        allow create: if signedIn()
+          && request.resource.data.keys().hasOnly(['by', 'text', 'at'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() >= 1 && request.resource.data.text.size() <= 500
+          && request.resource.data.at is number
+          && ((request.resource.data.by == 'user' && getAfter(ticketPath(id)).data.uid == request.auth.uid)
+              || (request.resource.data.by == 'admin' && isStaff()));
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+    }
+
+    // ---------- অ্যাডমিন অ্যাকশন লগ (লিখলে আর বদলানো যায় না) ----------
+    match /adminLog/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+  }
+}
